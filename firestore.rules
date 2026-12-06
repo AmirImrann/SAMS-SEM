@@ -1,0 +1,77 @@
+rules_version = '2';
+
+// Security rules for the Manage Entrepreneurship Competition module (SAMS-UC-200).
+//
+// NOTE: login in SAMS is not on Firebase Authentication yet (that is the
+// UC-100 module), so these rules cannot check WHO is writing. They check
+// WHAT is written: required fields, valid values, one registration per user
+// per competition, and no registration after entries close.
+// Once the team adds Firebase Auth, also require `request.auth != null`
+// and an admin role for writes to /competitions.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function validCompetition(d) {
+      return d.keys().hasAll(['name', 'organizer', 'description', 'level', 'entryDeadline',
+                              'eventDate', 'tags', 'prize', 'eligibility', 'faculties',
+                              'entriesClosed', 'createdAt', 'updatedAt'])
+        && d.name is string && d.name.size() > 0 && d.name.size() <= 150
+        && d.organizer is string && d.organizer.size() > 0
+        && d.description is string && d.description.size() > 0 && d.description.size() <= 5000
+        && d.prize is string && d.prize.size() > 0
+        && d.level in ['university', 'state', 'national', 'international']
+        && d.eligibility in ['students', 'staff', 'both']
+        && d.entryDeadline is timestamp && d.eventDate is timestamp
+        && d.eventDate >= d.entryDeadline
+        && d.tags is list && d.tags.size() > 0 && d.tags.size() <= 20
+        && d.faculties is list
+        && d.entriesClosed is bool;
+    }
+
+    // ------------------------------------------------------ competitions
+    match /competitions/{competitionId} {
+      allow read: if true;
+      allow create, update: if validCompetition(request.resource.data);
+      allow delete: if false;
+    }
+
+    // ------------------------------------------- competition_entries
+    // Document id = <competitionId>_<leaderUserId>, so a user can lead only
+    // one team per competition. The leader can change the team or withdraw
+    // while the competition is still open; after that the entry is locked.
+    function competitionOf(competitionId) {
+      return get(/databases/$(database)/documents/competitions/$(competitionId)).data;
+    }
+
+    function isOpen(competitionId) {
+      return exists(/databases/$(database)/documents/competitions/$(competitionId))
+        && competitionOf(competitionId).entriesClosed == false
+        && request.time < competitionOf(competitionId).entryDeadline + duration.value(1, 'd');
+    }
+
+    function validEntry(d) {
+      return d.teamName is string && d.teamName.size() > 0 && d.teamName.size() <= 100
+        && d.members is list && d.members.size() <= 4;
+    }
+
+    match /competition_entries/{entryId} {
+      allow read: if true;
+
+      allow create: if
+        entryId == request.resource.data.competitionId + '_' + request.resource.data.userId
+        && validEntry(request.resource.data)
+        && isOpen(request.resource.data.competitionId);
+
+      // Leader edits the team: competition, leader and registration date stay the same.
+      allow update: if
+        request.resource.data.competitionId == resource.data.competitionId
+        && request.resource.data.userId == resource.data.userId
+        && request.resource.data.registeredAt == resource.data.registeredAt
+        && validEntry(request.resource.data)
+        && isOpen(resource.data.competitionId);
+
+      // Leader withdraws the team.
+      allow delete: if isOpen(resource.data.competitionId);
+    }
+  }
+}
